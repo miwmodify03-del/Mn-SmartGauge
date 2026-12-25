@@ -1,0 +1,137 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/mn/gauge
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.mn.gauge'
+            compileSdk 35
+            defaultConfig { applicationId 'com.mn.gauge'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+            <application android:label="MN Smart Gauge" android:usesCleartextTraffic="true">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden"
+                  android:theme="@android:style/Theme.Black.NoTitleBar">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/mn/gauge/MainActivity.java <<'EOF'
+          package com.mn.gauge;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.*;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.*;
+          import java.net.URL;
+
+          public class MainActivity extends Activity {
+            static final String HOME = "http://192.168.4.1/";
+            WebView web;
+            ConnectivityManager cm;
+            ConnectivityManager.NetworkCallback cb;
+            String csvUrl;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.setBackgroundColor(0xFF00030E);
+              web.setWebViewClient(new WebViewClient() {
+                @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                  if (!r.isForMainFrame()) return;
+                  v.loadDataWithBaseURL(null, "<meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                      + "<body style='background:#00030e;color:#fff;text-align:center;font-family:sans-serif;padding-top:30vh'>"
+                      + "<p>ยังต่อเกจไม่ได้<br>เปิด WiFi บนเกจ แล้วต่อมือถือเข้า WiFi นั้น</p>"
+                      + "<a style='color:#5ef;font-size:22px' href='" + HOME + "'>ลองใหม่</a>", "text/html", "utf-8", null);
+                }
+              });
+              web.setDownloadListener((url, agent, disposition, mime, length) -> {
+                if (!url.startsWith("http")) return;
+                csvUrl = url;
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("text/csv");
+                i.putExtra(Intent.EXTRA_TITLE, Uri.parse(url).getLastPathSegment());
+                startActivityForResult(i, 1);
+              });
+              setContentView(web);
+
+              // ใช้ WiFi ของเกจแม้ไม่มีอินเทอร์เน็ต (ไม่ให้สลับไปใช้เน็ตมือถือ)
+              cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+              cb = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network n) {
+                  cm.bindProcessToNetwork(n);
+                  runOnUiThread(() -> web.loadUrl(HOME));
+                }
+              };
+              cm.requestNetwork(new NetworkRequest.Builder()
+                  .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                  .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), cb);
+              web.loadUrl(HOME);
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (req != 1 || res != RESULT_OK || data == null) return;
+              Uri to = data.getData();
+              new Thread(() -> {
+                String msg = "บันทึกแล้ว";
+                try (InputStream in = new URL(csvUrl).openStream();
+                     OutputStream out = getContentResolver().openOutputStream(to)) {
+                  byte[] buf = new byte[4096];
+                  for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                } catch (Exception e) { msg = "บันทึกไม่สำเร็จ"; }
+                String m = msg;
+                runOnUiThread(() -> Toast.makeText(this, m, Toast.LENGTH_SHORT).show());
+              }).start();
+            }
+
+            @Override public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+
+            @Override protected void onDestroy() {
+              cm.unregisterNetworkCallback(cb);
+              super.onDestroy();
+            }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MN-SmartGauge-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
